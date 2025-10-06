@@ -1,0 +1,87 @@
+name: Weekly k6 Load Test
+
+on:
+  schedule:
+    - cron: '0 9 * * 1'  # Every Monday at 9:00 AM UTC
+  workflow_dispatch:
+
+jobs:
+  load-test:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install k6
+        run: |
+          sudo gpg -k
+          sudo gpg --no-default-keyring --keyring /usr/share/keyrings/k6-archive-keyring.gpg --keyserver hkp://keyserver.ubuntu.com:80 --recv-keys C5AD17C747E3415A3642D57D77C6C491D6AC1D69
+          echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" | sudo tee /etc/apt/sources.list.d/k6.list
+          sudo apt-get update
+          sudo apt-get install k6
+
+      - name: Run k6 Test
+        id: k6_test
+        continue-on-error: true
+        run: k6 run --summary-export=summary.json loadTest.js | tee test-output.txt
+
+      - name: Parse Results
+        id: results
+        run: |
+          HTTP_REQS=$(jq -r '.metrics.http_reqs.values.count // 0' summary.json)
+          AVG_MS=$(jq -r '.metrics.http_req_duration.values.avg // 0' summary.json | xargs printf "%.0f")
+          P95_MS=$(jq -r '.metrics.http_req_duration.values["p(95)"] // 0' summary.json | xargs printf "%.0f")
+          FAILED_PCT=$(jq -r '.metrics.http_req_failed.values.rate // 0' summary.json | awk '{printf "%.2f", $1*100}')
+          
+          echo "http_reqs=$HTTP_REQS" >> $GITHUB_OUTPUT
+          echo "avg_ms=$AVG_MS" >> $GITHUB_OUTPUT
+          echo "p95_ms=$P95_MS" >> $GITHUB_OUTPUT
+          echo "failed_pct=$FAILED_PCT" >> $GITHUB_OUTPUT
+          
+          if [ "${{ steps.k6_test.outcome }}" == "success" ]; then
+            echo "status=✅ PASSED" >> $GITHUB_OUTPUT
+          else
+            echo "status=❌ FAILED" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: k6-results
+          path: |
+            summary.json
+            test-output.txt
+          retention-days: 30
+
+      - name: Slack Notification
+        uses: slackapi/slack-github-action@v1.25.0
+        with:
+          channel-id: 'C09KQARBP9N'  # Replace with your channel ID (e.g., C1234567890)
+          payload: |
+            {
+              "text": "k6 Load Test - ${{ steps.results.outputs.status }}",
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {"type": "plain_text", "text": "📊 k6 Load Test Report"}
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {"type": "mrkdwn", "text": "*Status:*\n${{ steps.results.outputs.status }}"},
+                    {"type": "mrkdwn", "text": "*Requests:*\n${{ steps.results.outputs.http_reqs }}"},
+                    {"type": "mrkdwn", "text": "*Avg Time:*\n${{ steps.results.outputs.avg_ms }}ms"},
+                    {"type": "mrkdwn", "text": "*P95 Time:*\n${{ steps.results.outputs.p95_ms }}ms"},
+                    {"type": "mrkdwn", "text": "*Failed:*\n${{ steps.results.outputs.failed_pct }}%"},
+                    {"type": "mrkdwn", "text": "*Details:*\n<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View Run>"}
+                  ]
+                }
+              ]
+            }
+        env:
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+
+      - name: Fail on Error
+        if: steps.k6_test.outcome != 'success'
+        run: exit 1
